@@ -66,7 +66,6 @@ uv run universal-downloader presets list
 uv run universal-downloader queue list
 ```
 
-See [docs/USAGE.md](docs/USAGE.md) for the complete command reference, configuration flags, and environment overrides.
 
 ### 3. Run Desktop UI (Local Browser Mode)
 
