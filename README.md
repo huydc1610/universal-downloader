@@ -1,8 +1,8 @@
-# downloadeverythingformat
+# universal-downloader
 
 ## Project Layout
 
-- `src/downloadeverythingformat/`: Application package source (`src/` layout)
+- `src/universal-downloader/`: Application package source (`src/` layout)
 - `tests/`: Automated test suite
 - `docs/AGENTS.md`: Project-specific agent instructions
 - `agentlog/`: Major update logs
@@ -18,7 +18,7 @@ uv sync
 Run the CLI entrypoint:
 
 ```bash
-uv run downloadeverythingformat
+uv run universal-downloader
 ```
 
 Run tests:

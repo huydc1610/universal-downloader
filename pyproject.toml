@@ -1,16 +1,20 @@
 [project]
-name = "downloadeverythingformat"
+name = "universal-downloader"
 version = "0.1.0"
-description = "Add your description here"
+description = "Universal Downloader CLI and extensible media and file download core"
 readme = "README.md"
 authors = [
     { name = "Đỗ Công Huy", email = "conghuy16102005@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "httpx>=0.29.0",
+    "mutagen>=1.48.1",
+    "yt-dlp>=2026.12.12",
+]
 
 [project.scripts]
-downloadeverythingformat = "downloadeverythingformat:main"
+universal-downloader = "universal_downloader.interfaces.cli.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]
