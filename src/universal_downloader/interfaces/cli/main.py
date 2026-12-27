@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from universal_downloader import __version__
 from universal_downloader.bootstrap import AppContainer, create_app
@@ -310,6 +311,65 @@ def _cmd_rpc(app: AppContainer) -> int:
     return 0
 
 
+def _cmd_serve(app: AppContainer, host: str, port: int) -> int:
+    class RpcHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors()
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            if self.path.rstrip("/") != "/rpc":
+                self.send_response(404)
+                self._send_cors()
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length)
+            try:
+                req = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                resp: dict[str, object] = {
+                    "api_version": "1.0",
+                    "id": None,
+                    "error": {
+                        "code": "ERR_INVALID_JSON",
+                        "message": str(exc),
+                        "retryable": False,
+                        "details": {},
+                    },
+                }
+            else:
+                resp = app.api_dispatcher.handle_request(req)
+            encoded = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self._send_cors()
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer((host, port), RpcHandler)
+    actual_port = server.server_address[1]
+    print(f"Local core RPC server listening on http://{host}:{actual_port}/rpc", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="universal-downloader",
@@ -361,6 +421,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_set.add_argument("--browser-profile")
 
     sub.add_parser("rpc", help="Run stdio JSON-RPC 1.0 local API loop")
+
+    p_serve = sub.add_parser("serve", help="Run local HTTP JSON-RPC 1.0 bridge for desktop UI")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8765)
     return parser
 
 
@@ -392,6 +456,8 @@ def main(argv: list[str] | None = None, app: AppContainer | None = None) -> int:
             return _cmd_config(container, args)
         if args.command == "rpc":
             return _cmd_rpc(container)
+        if args.command == "serve":
+            return _cmd_serve(container, args.host, args.port)
         return 1
     except AppError as exc:
         print(f"Error [{exc.code}]: {exc.message}", file=sys.stderr)

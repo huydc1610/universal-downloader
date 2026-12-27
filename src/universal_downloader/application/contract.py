@@ -1,3 +1,4 @@
+import threading
 from dataclasses import asdict
 
 from universal_downloader.application.history_service import HistoryService
@@ -69,6 +70,7 @@ def _serialize_probe(result: ProbeResult) -> dict[str, object]:
                 "artist_or_uploader": i.artist_or_uploader,
                 "album": i.album,
                 "duration_seconds": i.duration_seconds,
+                "thumbnail_url": i.thumbnail_url,
                 "available": i.available,
                 "unavailable_reason": i.unavailable_reason,
                 "livestream_status": str(i.livestream_status),
@@ -322,6 +324,19 @@ class LocalCoreApiDispatcher:
             )
             return [_serialize_job(j) for j in jobs]
 
+        if method == "queue.run":
+            batch_id = str(params["batch_id"]) if params.get("batch_id") else None
+            if params.get("sync", False):
+                jobs = self._queue.process_pending(batch_id=batch_id)
+                return {"started": True, "jobs": [_serialize_job(j) for j in jobs]}
+            worker = threading.Thread(
+                target=self._queue.process_pending,
+                kwargs={"batch_id": batch_id},
+                daemon=True,
+            )
+            worker.start()
+            return {"started": True}
+
         if method == "presets.list":
             return [
                 {
@@ -335,6 +350,10 @@ class LocalCoreApiDispatcher:
                     "output_kind": str(p.config.output_kind),
                     "format_name": p.config.format_name,
                     "quality": p.config.quality,
+                    "thumbnail_mode": str(p.config.thumbnail_mode),
+                    "write_metadata": p.config.write_metadata,
+                    "subtitle_mode": str(p.config.subtitle_mode),
+                    "destination_dir": p.config.destination_dir,
                 }
                 for p in self._presets.list_presets()
             ]
@@ -354,6 +373,11 @@ class LocalCoreApiDispatcher:
             )
             return {"preset_id": saved.preset_id, "name": saved.name}
 
+        if method == "presets.delete":
+            preset_id = str(params.get("preset_id") or "")
+            self._presets.delete_custom_preset(preset_id)
+            return {"deleted": preset_id}
+
         if method == "history.list":
             query = params.get("query")
             entries = self._history.list_history(str(query) if query else None)
@@ -370,5 +394,56 @@ class LocalCoreApiDispatcher:
                 }
                 for e in entries
             ]
+
+        if method == "history.clear":
+            self._history.clear_history()
+            return {"cleared": True}
+
+        if method == "config.get":
+            settings = self._settings_repo.load()
+            return {
+                "default_download_dir": settings.default_download_dir,
+                "max_concurrency": settings.max_concurrency,
+                "max_retries": settings.max_retries,
+                "collision_policy": str(settings.collision_policy),
+                "auto_download_enabled": settings.auto_download_enabled,
+                "active_cookie_profile_id": settings.active_cookie_profile_id,
+                "cookie_file_configured": bool(settings.cookie_file_path),
+            }
+
+        if method == "config.set":
+            settings = self._settings_repo.load()
+            if "max_concurrency" in params and params["max_concurrency"] is not None:
+                val = int(params["max_concurrency"])
+                if val < 1:
+                    raise AppError("ERR_INVALID_PARAMS", "max_concurrency must be >= 1.")
+                settings.max_concurrency = val
+            if "max_retries" in params and params["max_retries"] is not None:
+                val = int(params["max_retries"])
+                if val < 0:
+                    raise AppError("ERR_INVALID_PARAMS", "max_retries must be >= 0.")
+                settings.max_retries = val
+            if params.get("default_download_dir"):
+                settings.default_download_dir = str(params["default_download_dir"])
+            if params.get("collision_policy"):
+                settings.collision_policy = CollisionPolicy(str(params["collision_policy"]))
+            if "auto_download_enabled" in params and params["auto_download_enabled"] is not None:
+                settings.auto_download_enabled = bool(params["auto_download_enabled"])
+            if "active_cookie_profile_id" in params:
+                val_prof = params["active_cookie_profile_id"]
+                settings.active_cookie_profile_id = str(val_prof) if val_prof else None
+            if "cookie_file_path" in params:
+                val_cookie = params["cookie_file_path"]
+                settings.cookie_file_path = str(val_cookie) if val_cookie else None
+            self._settings_repo.save(settings)
+            return {
+                "default_download_dir": settings.default_download_dir,
+                "max_concurrency": settings.max_concurrency,
+                "max_retries": settings.max_retries,
+                "collision_policy": str(settings.collision_policy),
+                "auto_download_enabled": settings.auto_download_enabled,
+                "active_cookie_profile_id": settings.active_cookie_profile_id,
+                "cookie_file_configured": bool(settings.cookie_file_path),
+            }
 
         raise AppError("ERR_METHOD_NOT_FOUND", f"Unknown API method '{method}'.")
