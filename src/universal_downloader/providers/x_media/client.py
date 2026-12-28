@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from urllib.parse import urlparse
 
-import gallery_dl.config as gcfg
-import gallery_dl.job as gjob
 import yt_dlp
 import yt_dlp.cookies
 
@@ -18,6 +16,7 @@ from universal_downloader.core.errors import (
     DeletedOrUnavailableError,
     ExtractorOutdatedError,
     LoginRequiredError,
+    MissingToolError,
     NetworkError,
     NoMediaInPostError,
     ProtectedOrPrivateError,
@@ -252,6 +251,11 @@ class GalleryDlXClient:
         cookie_file_path: str | None = None,
         browser_profile: str | None = None,
     ) -> XRawExtraction:
+        try:
+            import gallery_dl.config as gcfg
+            import gallery_dl.job as gjob
+        except ImportError as exc:
+            raise MissingToolError("gallery-dl") from exc
         buf = io.StringIO()
         with self._lock:
             gcfg.clear()
