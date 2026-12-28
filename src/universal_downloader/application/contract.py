@@ -1,5 +1,8 @@
+import subprocess
+import sys
 import threading
 from dataclasses import asdict
+from pathlib import Path
 
 from universal_downloader.application.history_service import HistoryService
 from universal_downloader.application.planning_service import PlanningService
@@ -44,6 +47,7 @@ def _serialize_probe(result: ProbeResult) -> dict[str, object]:
         "estimated_total_bytes": result.estimated_total_bytes,
         "is_approximate_size": result.is_approximate_size,
         "is_partial_preview": bool(result.extensions.get("is_partial_preview", False)),
+        "total_item_count": int(result.extensions.get("total_playlist_count") or len(result.items)),
         "highlighted_item_index": result.extensions.get("highlighted_item_index"),
         "timings": result.extensions.get("timings", {}),
         "capabilities": sorted(str(c) for c in result.capabilities),
@@ -72,6 +76,7 @@ def _serialize_probe(result: ProbeResult) -> dict[str, object]:
                 "title": i.title,
                 "artist_or_uploader": i.artist_or_uploader,
                 "album": i.album,
+                "playlist_index": i.playlist_index,
                 "duration_seconds": i.duration_seconds,
                 "thumbnail_url": i.thumbnail_url,
                 "preview_thumbnail_url": i.preview_thumbnail_url,
@@ -480,5 +485,32 @@ class LocalCoreApiDispatcher:
                 "active_cookie_profile_id": settings.active_cookie_profile_id,
                 "cookie_file_configured": bool(settings.cookie_file_path),
             }
+
+        if method == "system.reveal_path":
+            raw_path = str(params.get("path") or "").strip()
+            if not raw_path:
+                raise AppError("ERR_INVALID_PARAMS", "Path cannot be empty.")
+            target = Path(raw_path).expanduser()
+            if sys.platform.startswith("win"):
+                if target.exists():
+                    subprocess.Popen(["explorer", f"/select,{target}"])
+                    return {"revealed": True, "path": str(target)}
+                if target.parent.exists():
+                    subprocess.Popen(["explorer", str(target.parent)])
+                    return {"revealed": True, "path": str(target.parent)}
+                raise AppError("ERR_NOT_FOUND", "File or folder no longer exists on disk.")
+            if sys.platform == "darwin":
+                if target.exists():
+                    subprocess.Popen(["open", "-R", str(target)])
+                    return {"revealed": True, "path": str(target)}
+                if target.parent.exists():
+                    subprocess.Popen(["open", str(target.parent)])
+                    return {"revealed": True, "path": str(target.parent)}
+                raise AppError("ERR_NOT_FOUND", "File or folder no longer exists on disk.")
+            open_dir = target if target.is_dir() else target.parent
+            if open_dir.exists():
+                subprocess.Popen(["xdg-open", str(open_dir)])
+                return {"revealed": True, "path": str(open_dir)}
+            raise AppError("ERR_NOT_FOUND", "File or folder no longer exists on disk.")
 
         raise AppError("ERR_METHOD_NOT_FOUND", f"Unknown API method '{method}'.")
