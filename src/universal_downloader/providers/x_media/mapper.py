@@ -1,3 +1,5 @@
+import time
+
 from universal_downloader.core.capabilities import Capability
 from universal_downloader.core.errors import NoMediaInPostError
 from universal_downloader.core.models.common import ContentKind, OutputKind
@@ -153,6 +155,7 @@ def map_x_extraction(
     source_url: str,
     highlighted_item_index: int | None = None,
 ) -> ProbeResult:
+    norm_start = time.perf_counter()
     if not extraction.media_items:
         raise NoMediaInPostError()
 
@@ -192,11 +195,17 @@ def map_x_extraction(
         if opt.required_capability is None or opt.required_capability in caps:
             options.append(opt)
 
+    is_partial = bool(extraction.extensions.get("is_partial_preview", False))
+    stage_timings = extraction.extensions.get("stage_timings")
+    norm_ms = round((time.perf_counter() - norm_start) * 1000, 2)
     ext: dict[str, object] = {
-        "is_partial_preview": False,
+        "is_partial_preview": is_partial,
         "post_id": extraction.post_id,
         "author_handle": extraction.author_handle,
+        "metadata_normalization_ms": norm_ms,
     }
+    if isinstance(stage_timings, dict):
+        ext["stage_timings"] = dict(stage_timings)
     if highlighted_item_index is not None and 1 <= highlighted_item_index <= total:
         ext["highlighted_item_index"] = highlighted_item_index
 

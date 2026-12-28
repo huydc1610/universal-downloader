@@ -3,6 +3,7 @@ import io
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Protocol
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from urllib.parse import urlparse
 import gallery_dl.config as gcfg
 import gallery_dl.job as gjob
 import yt_dlp
+import yt_dlp.cookies
 
 from universal_downloader.core.errors import (
     AppError,
@@ -285,6 +287,36 @@ class GalleryDlXClient:
 
 
 class YtDlpXFallbackClient:
+    def __init__(self) -> None:
+        self._cookie_lock = threading.Lock()
+        self._cookie_jars: dict[
+            tuple[str | None, str | None], yt_dlp.cookies.YoutubeDLCookieJar
+        ] = {}
+        self.cookie_load_count = 0
+
+    def _get_session_cookiejar(
+        self,
+        cookie_file_path: str | None,
+        browser_profile: str | None,
+    ) -> tuple[yt_dlp.cookies.YoutubeDLCookieJar | None, float]:
+        if not cookie_file_path and not browser_profile:
+            return None, 0.0
+        t0 = time.perf_counter()
+        key = (cookie_file_path, browser_profile)
+        with self._cookie_lock:
+            cached = self._cookie_jars.get(key)
+            if cached is not None:
+                return cached, round((time.perf_counter() - t0) * 1000, 2)
+            self.cookie_load_count += 1
+            if cookie_file_path:
+                jar = yt_dlp.cookies.YoutubeDLCookieJar(cookie_file_path)
+                jar.load()
+            else:
+                assert browser_profile is not None
+                jar = yt_dlp.cookies.extract_cookies_from_browser(browser_profile)
+            self._cookie_jars[key] = jar
+            return jar, round((time.perf_counter() - t0) * 1000, 2)
+
     def extract_post(
         self,
         canonical_url: str,
@@ -302,12 +334,12 @@ class YtDlpXFallbackClient:
             "retries": 2,
             "extractor_retries": 1,
         }
-        if cookie_file_path:
-            opts["cookiefile"] = cookie_file_path
-        elif browser_profile:
-            opts["cookiesfrombrowser"] = (browser_profile,)
+        session_jar, cookie_ms = self._get_session_cookiejar(cookie_file_path, browser_profile)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
+                if session_jar is not None:
+                    for cookie in session_jar:
+                        ydl.cookiejar.set_cookie(cookie)
                 info = ydl.extract_info(canonical_url, download=False)
         except yt_dlp.utils.DownloadError as exc:
             raise classify_x_error(str(exc)) from exc
@@ -354,6 +386,7 @@ class YtDlpXFallbackClient:
             post_text=str(info.get("description") or info.get("title") or "").strip(),
             post_date=str(info.get("upload_date") or "").strip() or None,
             media_items=tuple(media_items),
+            extensions={"cookie_loading_ms": cookie_ms},
         )
 
 
@@ -405,14 +438,66 @@ def merge_and_dedupe_extractions(
     )
 
 
+def _with_probe_metadata(
+    extraction: XRawExtraction,
+    is_partial_preview: bool,
+    stage_timings: dict[str, object],
+) -> XRawExtraction:
+    ext = dict(extraction.extensions)
+    ext["is_partial_preview"] = is_partial_preview
+    ext["stage_timings"] = stage_timings
+    return XRawExtraction(
+        post_id=extraction.post_id,
+        canonical_url=extraction.canonical_url,
+        author_name=extraction.author_name,
+        author_handle=extraction.author_handle,
+        post_text=extraction.post_text,
+        post_date=extraction.post_date,
+        media_items=extraction.media_items,
+        warnings=extraction.warnings,
+        extensions=ext,
+    )
+
+
 class HybridXClient:
     def __init__(
         self,
         primary: XExtractionClient | None = None,
         secondary: XExtractionClient | None = None,
+        primary_cache_ttl_seconds: float = 120.0,
     ) -> None:
         self._primary = primary or GalleryDlXClient()
         self._secondary = secondary or YtDlpXFallbackClient()
+        self._primary_cache_ttl = primary_cache_ttl_seconds
+        self._primary_cache_lock = threading.Lock()
+        self._primary_cache: dict[
+            tuple[str, str | None, str | None], tuple[float, XRawExtraction]
+        ] = {}
+
+    def _get_cached_primary(
+        self,
+        post_id: str,
+        cookie_file_path: str | None,
+        browser_profile: str | None,
+    ) -> XRawExtraction | None:
+        key = (post_id, cookie_file_path, browser_profile)
+        now = time.monotonic()
+        with self._primary_cache_lock:
+            hit = self._primary_cache.get(key)
+            if hit and (now - hit[0]) <= self._primary_cache_ttl:
+                return hit[1]
+        return None
+
+    def _set_cached_primary(
+        self,
+        post_id: str,
+        cookie_file_path: str | None,
+        browser_profile: str | None,
+        extraction: XRawExtraction,
+    ) -> None:
+        key = (post_id, cookie_file_path, browser_profile)
+        with self._primary_cache_lock:
+            self._primary_cache[key] = (time.monotonic(), extraction)
 
     def extract_post(
         self,
@@ -420,28 +505,79 @@ class HybridXClient:
         post_id: str,
         cookie_file_path: str | None = None,
         browser_profile: str | None = None,
+        fast_preview: bool = False,
     ) -> XRawExtraction:
         primary_err: Exception | None = None
         primary_res: XRawExtraction | None = None
-        try:
-            primary_res = self._primary.extract_post(
-                canonical_url,
-                post_id,
-                cookie_file_path=cookie_file_path,
-                browser_profile=browser_profile,
-            )
-        except (LoginRequiredError, ProtectedOrPrivateError, SensitiveMediaRestrictedError, RateLimitedError):
-            raise
-        except (AppError, OSError, RuntimeError, ValueError) as exc:
-            primary_err = exc
+        gallery_dl_ms = 0.0
+        yt_dlp_ms = 0.0
+        merge_dedupe_ms = 0.0
+        cookie_loading_ms = 0.0
+        primary_cache_hit = False
+
+        if not fast_preview:
+            cached = self._get_cached_primary(post_id, cookie_file_path, browser_profile)
+            if cached is not None:
+                primary_res = cached
+                primary_cache_hit = True
+
+        if primary_res is None:
+            t_gdl = time.perf_counter()
+            try:
+                primary_res = self._primary.extract_post(
+                    canonical_url,
+                    post_id,
+                    cookie_file_path=cookie_file_path,
+                    browser_profile=browser_profile,
+                )
+            except (LoginRequiredError, ProtectedOrPrivateError, SensitiveMediaRestrictedError, RateLimitedError):
+                raise
+            except (AppError, OSError, RuntimeError, ValueError) as exc:
+                primary_err = exc
+            finally:
+                gallery_dl_ms = round((time.perf_counter() - t_gdl) * 1000, 2)
 
         if primary_res is not None:
             has_video = any(m.media_type == "video" for m in primary_res.media_items)
             has_card = bool(primary_res.extensions.get("has_card"))
             if primary_res.media_items and not has_video:
-                return primary_res
+                return _with_probe_metadata(
+                    primary_res,
+                    is_partial_preview=False,
+                    stage_timings={
+                        "gallery_dl_ms": gallery_dl_ms,
+                        "yt_dlp_ms": 0.0,
+                        "merge_dedupe_ms": 0.0,
+                        "cookie_loading_ms": 0.0,
+                        "primary_cache_hit": primary_cache_hit,
+                    },
+                )
             if not primary_res.media_items and not has_card:
-                return primary_res
+                return _with_probe_metadata(
+                    primary_res,
+                    is_partial_preview=False,
+                    stage_timings={
+                        "gallery_dl_ms": gallery_dl_ms,
+                        "yt_dlp_ms": 0.0,
+                        "merge_dedupe_ms": 0.0,
+                        "cookie_loading_ms": 0.0,
+                        "primary_cache_hit": primary_cache_hit,
+                    },
+                )
+            if fast_preview and primary_res.media_items and has_video:
+                self._set_cached_primary(post_id, cookie_file_path, browser_profile, primary_res)
+                return _with_probe_metadata(
+                    primary_res,
+                    is_partial_preview=True,
+                    stage_timings={
+                        "gallery_dl_ms": gallery_dl_ms,
+                        "yt_dlp_ms": 0.0,
+                        "merge_dedupe_ms": 0.0,
+                        "cookie_loading_ms": 0.0,
+                        "primary_cache_hit": primary_cache_hit,
+                    },
+                )
+            t_ydl = time.perf_counter()
             try:
                 sec_res = self._secondary.extract_post(
                     canonical_url,
@@ -449,16 +585,56 @@ class HybridXClient:
                     cookie_file_path=cookie_file_path,
                     browser_profile=browser_profile,
                 )
-                return merge_and_dedupe_extractions(primary_res, sec_res)
+                yt_dlp_ms = round((time.perf_counter() - t_ydl) * 1000, 2)
+                cookie_loading_ms = float(sec_res.extensions.get("cookie_loading_ms") or 0.0)
+                t_merge = time.perf_counter()
+                merged = merge_and_dedupe_extractions(primary_res, sec_res)
+                merge_dedupe_ms = round((time.perf_counter() - t_merge) * 1000, 2)
+                return _with_probe_metadata(
+                    merged,
+                    is_partial_preview=False,
+                    stage_timings={
+                        "gallery_dl_ms": gallery_dl_ms,
+                        "yt_dlp_ms": yt_dlp_ms,
+                        "merge_dedupe_ms": merge_dedupe_ms,
+                        "cookie_loading_ms": cookie_loading_ms,
+                        "primary_cache_hit": primary_cache_hit,
+                    },
+                )
             except (AppError, OSError, RuntimeError, ValueError):
-                return primary_res
+                yt_dlp_ms = round((time.perf_counter() - t_ydl) * 1000, 2)
+                return _with_probe_metadata(
+                    primary_res,
+                    is_partial_preview=False,
+                    stage_timings={
+                        "gallery_dl_ms": gallery_dl_ms,
+                        "yt_dlp_ms": yt_dlp_ms,
+                        "merge_dedupe_ms": 0.0,
+                        "cookie_loading_ms": cookie_loading_ms,
+                        "primary_cache_hit": primary_cache_hit,
+                    },
+                )
 
+        t_ydl = time.perf_counter()
         try:
-            return self._secondary.extract_post(
+            sec_res = self._secondary.extract_post(
                 canonical_url,
                 post_id,
                 cookie_file_path=cookie_file_path,
                 browser_profile=browser_profile,
+            )
+            yt_dlp_ms = round((time.perf_counter() - t_ydl) * 1000, 2)
+            cookie_loading_ms = float(sec_res.extensions.get("cookie_loading_ms") or 0.0)
+            return _with_probe_metadata(
+                sec_res,
+                is_partial_preview=False,
+                stage_timings={
+                    "gallery_dl_ms": gallery_dl_ms,
+                    "yt_dlp_ms": yt_dlp_ms,
+                    "merge_dedupe_ms": 0.0,
+                    "cookie_loading_ms": cookie_loading_ms,
+                    "primary_cache_hit": primary_cache_hit,
+                },
             )
         except (AppError, OSError, RuntimeError, ValueError):
             if primary_err is not None and not isinstance(primary_err, DeletedOrUnavailableError):

@@ -1,3 +1,4 @@
+import inspect
 from pathlib import Path
 
 from universal_downloader.core.capabilities import Capability
@@ -88,12 +89,22 @@ class XMediaSourceProvider:
             raise UnsupportedSourceError(
                 "Only individual post links are supported; profiles, timelines, bookmarks, and search pages are out of scope."
             )
-        extraction = self._client.extract_post(
-            canonical_url=parsed.canonical_url,
-            post_id=parsed.post_id,
-            cookie_file_path=context.cookie_file_path,
-            browser_profile=context.browser_profile,
-        )
+        sig = inspect.signature(self._client.extract_post)
+        if "fast_preview" in sig.parameters:
+            extraction = self._client.extract_post(
+                canonical_url=parsed.canonical_url,
+                post_id=parsed.post_id,
+                cookie_file_path=context.cookie_file_path,
+                browser_profile=context.browser_profile,
+                fast_preview=request.fast_preview,
+            )
+        else:
+            extraction = self._client.extract_post(
+                canonical_url=parsed.canonical_url,
+                post_id=parsed.post_id,
+                cookie_file_path=context.cookie_file_path,
+                browser_profile=context.browser_profile,
+            )
         return map_x_extraction(
             extraction=extraction,
             provider_id=self.manifest.provider_id,

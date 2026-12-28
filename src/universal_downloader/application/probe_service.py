@@ -169,6 +169,7 @@ class ProbeService:
             input_ref, preferred_provider_id=preferred_provider_id
         )
         url_classification_ms = round((time.perf_counter() - cls_start) * 1000, 2)
+        canon_start = time.perf_counter()
         cache_key = canonical_content_key(
             provider.manifest.provider_id,
             normalized,
@@ -176,8 +177,10 @@ class ProbeService:
             playlist_start=playlist_start,
             playlist_end=playlist_end,
         )
+        canonicalization_ms = round((time.perf_counter() - canon_start) * 1000, 2)
 
         if not bypass_cache:
+            cache_start = time.perf_counter()
             now = time.monotonic()
             cached_result: ProbeResult | None = None
             with self._cache_lock:
@@ -188,12 +191,16 @@ class ProbeService:
                     preview_entry = self._preview_cache.get(cache_key)
                     if preview_entry and (now - preview_entry[0]) <= self._metadata_ttl:
                         cached_result = preview_entry[1]
+            cache_lookup_ms = round((time.perf_counter() - cache_start) * 1000, 2)
             if cached_result is not None:
                 timings = dict(cached_result.extensions.get("timings") or {})
                 timings.update(
                     {
                         "url_classification_ms": url_classification_ms,
+                        "canonicalization_ms": canonicalization_ms,
+                        "cache_lookup_ms": cache_lookup_ms,
                         "provider_probe_ms": 0.0,
+                        "first_useful_preview_ms": round(url_classification_ms + canonicalization_ms + cache_lookup_ms, 2),
                         "cache_hit": True,
                         "cookies_used": cookies_used,
                     }
@@ -247,11 +254,15 @@ class ProbeService:
 
         is_partial = bool(result.extensions.get("is_partial_preview", False))
         norm_ms = float(result.extensions.get("metadata_normalization_ms") or 0.0)
+        stage_timings = result.extensions.get("stage_timings")
         is_playlist = result.content_kind in {ContentKind.PLAYLIST, ContentKind.ALBUM}
         timings = {
             "url_classification_ms": url_classification_ms,
+            "canonicalization_ms": canonicalization_ms,
             "provider_probe_ms": provider_probe_ms,
             "metadata_normalization_ms": norm_ms,
+            "format_normalization_ms": norm_ms,
+            "first_useful_preview_ms": round(url_classification_ms + canonicalization_ms + provider_probe_ms, 2),
             "format_options_ready_ms": None if is_partial else provider_probe_ms,
             "playlist_first_page_ready_ms": provider_probe_ms if (is_playlist and is_partial) else None,
             "playlist_complete_ms": provider_probe_ms if (is_playlist and not is_partial) else None,
@@ -261,6 +272,8 @@ class ProbeService:
             "item_count": len(result.items),
             "cookies_used": cookies_used,
         }
+        if isinstance(stage_timings, dict):
+            timings.update(stage_timings)
         ext = dict(result.extensions)
         ext["timings"] = timings
         enriched = replace(result, extensions=ext)
