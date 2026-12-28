@@ -82,6 +82,7 @@ DIRECT_FILE_EXTENSIONS = frozenset(
         ".jpeg",
         ".png",
         ".webp",
+        ".gif",
     }
 )
 
@@ -190,7 +191,7 @@ class DirectHttpSourceProvider:
                 required=True,
             )
         ]
-        if selection.output_kind in {OutputKind.AUDIO, OutputKind.VIDEO}:
+        if selection.output_kind in {OutputKind.AUDIO, OutputKind.VIDEO, OutputKind.GIF}:
             if not item.extensions.get("convertible_media", False):
                 raise AccessDeniedError(
                     "Conversion is only allowed for supported media types."
@@ -203,6 +204,20 @@ class DirectHttpSourceProvider:
                         params={
                             "target_format": selection.format_name,
                             "quality": selection.quality,
+                        },
+                        required=True,
+                    )
+                )
+            elif selection.output_kind == OutputKind.GIF:
+                steps.append(
+                    ProcessorStep(
+                        processor_id="video_to_gif",
+                        activity_label="Converting video to GIF",
+                        params={
+                            "fps": selection.provider_options.get("gif_fps", 30),
+                            "max_width": selection.provider_options.get("gif_max_width", 720),
+                            "loop": selection.provider_options.get("gif_loop", 0),
+                            "quality_preset": selection.provider_options.get("gif_quality", "balanced"),
                         },
                         required=True,
                     )

@@ -1,4 +1,6 @@
 import base64
+import shutil
+import subprocess
 from pathlib import Path
 
 from mutagen.flac import FLAC, Picture
@@ -15,14 +17,46 @@ from universal_downloader.core.ports.processor import (
 from universal_downloader.core.ports.transport import DownloadedFile
 
 
-def _detect_mime(image_bytes: bytes, path: Path) -> str:
-    if image_bytes.startswith(b"\x89PNG"):
-        return "image/png"
-    if image_bytes.startswith(b"\xff\xd8"):
+def _detect_mime(image_bytes: bytes) -> str | None:
+    if image_bytes.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
-    if path.suffix.lower() == ".png":
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
-    return "image/jpeg"
+    return None
+
+
+def _normalize_artwork_bytes(
+    thumb_path: Path, crop_square: bool
+) -> tuple[bytes, str] | None:
+    raw = thumb_path.read_bytes()
+    detected = _detect_mime(raw)
+    if detected is not None and not crop_square:
+        return raw, detected
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return (raw, detected) if detected is not None else None
+
+    tmp_jpg = thumb_path.with_name(f"{thumb_path.name}.art.part.jpg")
+    cmd = [ffmpeg_bin, "-y", "-nostdin", "-loglevel", "error", "-i", str(thumb_path)]
+    if crop_square:
+        cmd.extend(["-vf", "crop='min(iw,ih)':'min(iw,ih)'"])
+    cmd.extend(["-frames:v", "1", "-q:v", "2", str(tmp_jpg)])
+    completed = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        if completed.returncode == 0 and tmp_jpg.exists():
+            converted = tmp_jpg.read_bytes()
+            if _detect_mime(converted) == "image/jpeg":
+                return converted, "image/jpeg"
+    finally:
+        tmp_jpg.unlink(missing_ok=True)
+    return (raw, detected) if detected is not None else None
 
 
 class EmbedArtworkProcessor:
@@ -47,8 +81,15 @@ class EmbedArtworkProcessor:
         if primary is None or thumb is None or not thumb.path.exists():
             return files
 
-        image_bytes = thumb.path.read_bytes()
-        mime = _detect_mime(image_bytes, thumb.path)
+        crop_square = bool(step.params.get("crop_square", False))
+        normalized = _normalize_artwork_bytes(thumb.path, crop_square)
+        if normalized is None:
+            context.warnings.append(
+                "Thumbnail image format could not be converted for embedding."
+            )
+            return files
+
+        image_bytes, mime = normalized
         ext = context.final_output_path.suffix.lower() or primary.path.suffix.lower()
 
         if ext == ".mp3":
@@ -66,7 +107,7 @@ class EmbedArtworkProcessor:
                     data=image_bytes,
                 )
             )
-            id3.save(str(primary.path))
+            id3.save(str(primary.path), v2_version=3)
         elif ext in {".m4a", ".mp4"}:
             mp4 = MP4(str(primary.path))
             cover_fmt = (

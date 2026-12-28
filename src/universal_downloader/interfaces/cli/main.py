@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from universal_downloader import __version__
@@ -281,8 +282,11 @@ def _cmd_config(app: AppContainer, args: argparse.Namespace) -> int:
 
 
 def _cmd_rpc(app: AppContainer) -> int:
+    stdout_lock = threading.Lock()
+
     def on_event(event) -> None:
-        print(json.dumps(event.to_envelope()), flush=True)
+        with stdout_lock:
+            print(json.dumps(event.to_envelope()), flush=True)
 
     unsubscribe = app.event_bus.subscribe(on_event)
     try:
@@ -305,7 +309,8 @@ def _cmd_rpc(app: AppContainer) -> int:
                 }
             else:
                 resp = app.api_dispatcher.handle_request(req)
-            print(json.dumps(resp), flush=True)
+            with stdout_lock:
+                print(json.dumps(resp), flush=True)
     finally:
         unsubscribe()
     return 0

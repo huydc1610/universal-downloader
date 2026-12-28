@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "gallery-dl>=1.32.23",
     "httpx>=0.29.0",
     "mutagen>=1.48.1",
     "yt-dlp>=2026.12.12",

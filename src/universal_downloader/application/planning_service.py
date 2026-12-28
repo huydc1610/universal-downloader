@@ -16,6 +16,7 @@ from universal_downloader.core.models.download import (
 from universal_downloader.core.models.probe import DownloadableItem, ProbeResult
 from universal_downloader.core.ports.environment import FilesystemPort
 from universal_downloader.shared.formatting import parse_selection_expression
+from universal_downloader.shared.gif import estimate_gif_warning
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,26 @@ class PlanningService:
                 warnings.append(
                     f"Converting lossy audio to {config.format_name.upper()} increases file size without increasing source quality."
                 )
+
+        if config.output_kind == OutputKind.GIF:
+            raw_fps = config.provider_options.get("gif_fps", 30)
+            fps = int(raw_fps) if str(raw_fps).isdigit() else 30
+            raw_width = config.provider_options.get("gif_max_width", 720)
+            max_width = int(raw_width) if str(raw_width).isdigit() else 720
+            for item in selected:
+                gif_warn = estimate_gif_warning(
+                    item.duration_seconds,
+                    width=item.extensions.get("width")
+                    if isinstance(item.extensions.get("width"), int)
+                    else None,
+                    height=item.extensions.get("height")
+                    if isinstance(item.extensions.get("height"), int)
+                    else None,
+                    fps=fps,
+                    max_width=max_width,
+                )
+                if gif_warn and gif_warn not in warnings:
+                    warnings.append(gif_warn)
 
         est_total = 0
         has_est = False

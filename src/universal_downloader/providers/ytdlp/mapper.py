@@ -1,3 +1,4 @@
+import time
 from urllib.parse import parse_qs, urlparse
 
 from universal_downloader.core.capabilities import Capability
@@ -127,11 +128,35 @@ def _infer_livestream_status(info: dict[str, object]) -> LivestreamStatus:
     return LivestreamStatus.NOT_LIVE
 
 
+def _preview_thumbnail_url(info: dict[str, object]) -> str | None:
+    thumbs = info.get("thumbnails")
+    if isinstance(thumbs, list) and thumbs:
+        preferred: list[tuple[int, str]] = []
+        fallback_urls: list[str] = []
+        for entry in thumbs:
+            if not isinstance(entry, dict):
+                continue
+            url = entry.get("url")
+            if not isinstance(url, str) or not url:
+                continue
+            fallback_urls.append(url)
+            width = int(entry.get("width") or 0)
+            if 180 <= width <= 640:
+                preferred.append((abs(width - 360), url))
+        if preferred:
+            preferred.sort(key=lambda pair: pair[0])
+            return preferred[0][1]
+        if fallback_urls:
+            return fallback_urls[min(1, len(fallback_urls) - 1)]
+    raw_thumb = info.get("thumbnail")
+    return str(raw_thumb) if isinstance(raw_thumb, str) and raw_thumb else None
+
+
 def _best_thumbnail_url(info: dict[str, object]) -> str | None:
     thumbs = info.get("thumbnails")
     if isinstance(thumbs, list) and thumbs:
         best_url: str | None = None
-        best_score = -1
+        best_score: tuple[int, int] = (-1, -1)
         for entry in thumbs:
             if not isinstance(entry, dict):
                 continue
@@ -140,7 +165,10 @@ def _best_thumbnail_url(info: dict[str, object]) -> str | None:
                 continue
             width = int(entry.get("width") or 0)
             height = int(entry.get("height") or 0)
-            score = width * height if width and height else int(entry.get("preference") or 0)
+            pixels = width * height if width and height else int(entry.get("preference") or 0)
+            lower_url = url.lower().split("?", 1)[0]
+            non_webp = 0 if lower_url.endswith(".webp") else 1
+            score = (pixels, non_webp)
             if score >= best_score:
                 best_score = score
                 best_url = url
@@ -275,7 +303,13 @@ def _map_item(
     extractor = str(
         info.get("extractor_key") or info.get("extractor") or parent_extractor or provider_id
     ).lower()
-    source_url = str(info.get("webpage_url") or info.get("url") or fallback_url)
+    raw_url = str(info.get("webpage_url") or info.get("url") or "").strip()
+    if raw_url.startswith("http"):
+        source_url = raw_url
+    elif item_id and "youtube" in extractor:
+        source_url = f"https://www.youtube.com/watch?v={item_id}"
+    else:
+        source_url = fallback_url
     live_status = _infer_livestream_status(info)
     kind = _infer_single_kind(info, provider_id, live_status)
     year_raw = info.get("release_year")
@@ -287,6 +321,10 @@ def _map_item(
     if track_num is None and playlist_index is not None:
         track_num = playlist_index
     duration = info.get("duration")
+    best_thumb = _best_thumbnail_url(info)
+    if best_thumb is None and "youtube" in extractor and len(item_id) == 11:
+        best_thumb = f"https://i.ytimg.com/vi/{item_id}/hqdefault.jpg"
+    preview_thumb = _preview_thumbnail_url(info) or best_thumb
     return DownloadableItem(
         item_id=item_id,
         source_url=source_url,
@@ -303,7 +341,8 @@ def _map_item(
         playlist_index=playlist_index,
         playlist_title=playlist_title,
         duration_seconds=float(duration) if isinstance(duration, (int, float)) and duration >= 0 else None,
-        thumbnail_url=_best_thumbnail_url(info),
+        thumbnail_url=best_thumb,
+        preview_thumbnail_url=preview_thumb,
         livestream_status=live_status,
         available=not is_unavailable,
         unavailable_reason=reason,
@@ -320,10 +359,12 @@ def map_probe_info(
     normalized_url: str,
     include_entries: bool = True,
 ) -> ProbeResult:
+    norm_start = time.perf_counter()
     info_type = str(info.get("_type") or "video").lower()
     ambiguity = include_entries and detect_video_playlist_ambiguity(normalized_url)
     extractor = str(info.get("extractor_key") or info.get("extractor") or "media")
     warnings: list[str] = []
+    is_partial_preview = bool(info.get("_udl_partial_preview", False))
 
     if info_type in {"playlist", "multi_video"}:
         raw_entries = info.get("entries") or []
@@ -354,6 +395,7 @@ def map_probe_info(
         ]
         total_est = sum(est_sizes) if est_sizes else None
         is_approx = total_est is not None
+        norm_ms = round((time.perf_counter() - norm_start) * 1000, 2)
         return ProbeResult(
             provider_id=provider_id,
             source_url=source_url,
@@ -377,6 +419,11 @@ def map_probe_info(
             has_video_and_playlist_ambiguity=ambiguity,
             estimated_total_bytes=total_est,
             is_approximate_size=is_approx,
+            extensions={
+                "is_partial_preview": is_partial_preview,
+                "metadata_normalization_ms": norm_ms,
+                "total_playlist_count": info.get("playlist_count") or len(items),
+            },
         )
 
     item = _map_item(info, provider_id=provider_id, fallback_url=source_url)
@@ -398,6 +445,13 @@ def map_probe_info(
         caps.add(Capability.SUBTITLES)
     if item.livestream_status != LivestreamStatus.NOT_LIVE:
         caps.add(Capability.LIVESTREAM)
+    if (
+        item.content_kind == ContentKind.SINGLE_VIDEO
+        and item.duration_seconds is not None
+        and item.duration_seconds <= 60.0
+    ):
+        caps.add(Capability.ANIMATED_GIF)
+    norm_ms = round((time.perf_counter() - norm_start) * 1000, 2)
     return ProbeResult(
         provider_id=provider_id,
         source_url=source_url,
@@ -412,4 +466,8 @@ def map_probe_info(
         has_video_and_playlist_ambiguity=ambiguity,
         estimated_total_bytes=est_bytes,
         is_approximate_size=is_approx,
+        extensions={
+            "is_partial_preview": is_partial_preview,
+            "metadata_normalization_ms": norm_ms,
+        },
     )

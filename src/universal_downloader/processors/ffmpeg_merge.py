@@ -1,6 +1,5 @@
 import shutil
 import subprocess
-from pathlib import Path
 
 from universal_downloader.core.capabilities import Capability
 from universal_downloader.core.errors import MissingToolError
@@ -44,11 +43,16 @@ class FfmpegMergeProcessor:
         container = str(step.params.get("container") or context.selection.format_name or "mp4").lower()
         if container in {"best", "original"}:
             container = "mp4"
-        merged_tmp = Path(f"{context.final_output_path}.merged.{container}.part")
+        merged_tmp = context.final_output_path.with_name(
+            f"{context.final_output_path.stem}.merged.part.{container}"
+        )
         merged_tmp.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
             ffmpeg_bin,
             "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
             "-i",
             str(primary_in),
             "-i",
@@ -57,7 +61,13 @@ class FfmpegMergeProcessor:
             "copy",
             str(merged_tmp),
         ]
-        completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.strip() or "FFmpeg stream merge failed.")
 

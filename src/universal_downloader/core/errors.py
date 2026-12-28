@@ -46,6 +46,23 @@ class UnsupportedSourceError(AppError):
             code="ERR_UNSUPPORTED_SOURCE",
             message=message,
             retryable=False,
+            details={
+                "error_state": "unsupported_url",
+                "next_action": "Verify the link points to a supported public post or direct media file.",
+            },
+        )
+
+
+class NoMediaInPostError(AppError):
+    def __init__(self, message: str = "This post contains no downloadable video, photo, or GIF.") -> None:
+        super().__init__(
+            code="ERR_NO_MEDIA_IN_POST",
+            message=message,
+            retryable=False,
+            details={
+                "error_state": "no_media_in_post",
+                "next_action": "Check that the post itself attaches a photo, video, or GIF.",
+            },
         )
 
 
@@ -75,6 +92,62 @@ class LoginRequiredError(AppError):
             code="ERR_LOGIN_REQUIRED",
             message=message,
             retryable=False,
+            details={
+                "error_state": "login_required",
+                "next_action": "Open Settings to configure your own browser profile or cookies.txt file.",
+            },
+        )
+
+
+class ProtectedOrPrivateError(AppError):
+    def __init__(self, message: str = "This post is protected or private and cannot be accessed without authorized account cookies.") -> None:
+        super().__init__(
+            code="ERR_PROTECTED_OR_PRIVATE",
+            message=message,
+            retryable=False,
+            details={
+                "error_state": "protected_or_private",
+                "next_action": "Only posts your signed-in account can view are accessible.",
+            },
+        )
+
+
+class DeletedOrUnavailableError(AppError):
+    def __init__(self, message: str = "This post or media item was deleted or is no longer available.") -> None:
+        super().__init__(
+            code="ERR_DELETED_OR_UNAVAILABLE",
+            message=message,
+            retryable=False,
+            details={
+                "error_state": "deleted_or_unavailable",
+                "next_action": "Verify the post still exists in a browser.",
+            },
+        )
+
+
+class SensitiveMediaRestrictedError(AppError):
+    def __init__(self, message: str = "This post is marked sensitive or age-restricted and requires signed-in cookies.") -> None:
+        super().__init__(
+            code="ERR_SENSITIVE_MEDIA_RESTRICTED",
+            message=message,
+            retryable=False,
+            details={
+                "error_state": "sensitive_media_restricted",
+                "next_action": "Open Settings and select your signed-in browser profile or cookies.txt.",
+            },
+        )
+
+
+class ExtractorOutdatedError(AppError):
+    def __init__(self, message: str = "The media extractor could not parse this source and may need an update.") -> None:
+        super().__init__(
+            code="ERR_EXTRACTOR_OUTDATED",
+            message=message,
+            retryable=False,
+            details={
+                "error_state": "extractor_outdated",
+                "next_action": "Update extraction engines (yt-dlp / gallery-dl) and retry.",
+            },
         )
 
 
@@ -110,6 +183,10 @@ class RateLimitedError(AppError):
             code="ERR_RATE_LIMITED",
             message=message,
             retryable=True,
+            details={
+                "error_state": "rate_limited",
+                "next_action": "Wait a short time before retrying.",
+            },
         )
 
 
@@ -119,6 +196,10 @@ class NetworkError(AppError):
             code="ERR_NETWORK",
             message=message,
             retryable=True,
+            details={
+                "error_state": "network_error",
+                "next_action": "Check your internet connection and try again.",
+            },
         )
 
 

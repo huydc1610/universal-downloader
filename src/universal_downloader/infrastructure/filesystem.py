@@ -68,6 +68,8 @@ def default_template_for(item: DownloadableItem, config: SelectionConfig) -> str
         return config.filename_template
     if config.output_kind == OutputKind.THUMBNAIL_ONLY:
         return "{title} - thumbnail.{ext}"
+    if item.extensions.get("author_handle") and item.extensions.get("source_post_id"):
+        return "{author_handle}-{post_id}-{index:02d}.{ext}"
     if item.content_kind == ContentKind.DIRECT_FILE or config.output_kind == OutputKind.ORIGINAL_FILE:
         return "{title}.{ext}"
     if item.content_kind == ContentKind.ALBUM:
@@ -88,6 +90,14 @@ def _resolved_extension(item: DownloadableItem, config: SelectionConfig) -> str:
     if config.output_kind == OutputKind.THUMBNAIL_ONLY:
         ext = config.format_name.lower().lstrip(".")
         return "jpg" if ext in {"", "best", "original"} else ext
+    if config.output_kind == OutputKind.GIF:
+        return "gif"
+    if config.output_kind == OutputKind.PHOTO:
+        ext = config.format_name.lower().lstrip(".")
+        if ext in {"", "best", "original"}:
+            orig = str(item.extensions.get("original_ext", "")).lower().lstrip(".")
+            return orig or "jpg"
+        return ext
     if config.output_kind == OutputKind.ORIGINAL_FILE:
         orig = str(item.extensions.get("original_ext", "")).lower().lstrip(".")
         return orig or "bin"
@@ -102,6 +112,11 @@ def render_output_path(item: DownloadableItem, config: SelectionConfig) -> Path:
     template = default_template_for(item, config)
     ext = _resolved_extension(item, config)
     artist = sanitize_filename_segment(item.artist_or_uploader, fallback="Unknown Artist")
+    raw_handle = str(item.extensions.get("author_handle") or "").lstrip("@")
+    author_handle = sanitize_filename_segment(raw_handle, fallback="author")
+    post_id = sanitize_filename_segment(
+        str(item.extensions.get("source_post_id") or item.item_id), fallback="post"
+    )
     title = sanitize_filename_segment(item.title, fallback="Untitled")
     album = sanitize_filename_segment(item.album or item.playlist_title, fallback="Album")
     playlist_title = sanitize_filename_segment(
@@ -113,6 +128,8 @@ def render_output_path(item: DownloadableItem, config: SelectionConfig) -> Path:
 
     replacements = {
         "artist": artist,
+        "author_handle": author_handle,
+        "post_id": post_id,
         "title": title,
         "album": album,
         "playlist_title": playlist_title,

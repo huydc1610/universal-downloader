@@ -62,6 +62,9 @@ class MatchResult:
 class ProbeRequest:
     input_ref: InputRef
     include_entries: bool = True
+    fast_preview: bool = False
+    playlist_start: int = 1
+    playlist_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,7 @@ class DownloadableItem:
     playlist_title: str | None = None
     duration_seconds: float | None = None
     thumbnail_url: str | None = None
+    preview_thumbnail_url: str | None = None
     livestream_status: LivestreamStatus = LivestreamStatus.NOT_LIVE
     available: bool = True
     unavailable_reason: str | None = None

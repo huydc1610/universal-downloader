@@ -44,6 +44,7 @@ class QueueService:
         self._event_bus = event_bus
         self._retry_backoff_seconds = retry_backoff_seconds
         self._tokens: dict[str, CancelToken] = {}
+        self._active_jobs: dict[str, DownloadJob] = {}
         self._lock = threading.Lock()
         self.recover_on_startup()
 
@@ -137,9 +138,24 @@ class QueueService:
             if batch_id
             else self._job_repo.list_all()
         )
+        with self._lock:
+            active_snapshot = dict(self._active_jobs)
+        merged: list[DownloadJob] = []
+        for job in jobs:
+            live = active_snapshot.get(job.job_id)
+            if live is not None:
+                job.state = live.state
+                job.current_activity_step = live.current_activity_step
+                job.progress_percent = live.progress_percent
+                job.bytes_downloaded = live.bytes_downloaded
+                job.total_bytes = live.total_bytes
+                job.speed_bytes_per_sec = live.speed_bytes_per_sec
+                job.eta_seconds = live.eta_seconds
+                job.warnings = list(live.warnings)
+            merged.append(job)
         if state is not None:
-            return [j for j in jobs if j.state == state]
-        return jobs
+            return [j for j in merged if j.state == state]
+        return merged
 
     def pause_job(self, job_id: str) -> DownloadJob | None:
         job = self._job_repo.get(job_id)
@@ -147,9 +163,16 @@ class QueueService:
             return None
         with self._lock:
             token = self._tokens.get(job_id)
+            live = self._active_jobs.get(job_id)
             if token is not None:
                 token.request_pause()
-        if job.state == JobState.QUEUED:
+                if live is not None:
+                    live.current_activity_step = "Pausing..."
+        if job.state == JobState.QUEUED or (
+            token is None
+            and job.state
+            in {JobState.DOWNLOADING, JobState.POSTPROCESSING, JobState.PROBING}
+        ):
             job.transition_to(JobState.PAUSED, "Paused")
             self._job_repo.save(job)
         return self._job_repo.get(job_id)
@@ -166,10 +189,17 @@ class QueueService:
         job = self._job_repo.get(job_id)
         if job is None:
             return None
+        with self._lock:
+            if job_id in self._active_jobs and job_id not in self._tokens:
+                self._active_jobs.pop(job_id, None)
         if job.state == JobState.PAUSED:
             job.transition_to(JobState.QUEUED, "Queued for resume")
             self._job_repo.save(job)
-        return job
+            with self._lock:
+                live = self._active_jobs.get(job_id)
+                if live is not None and live.state == JobState.PAUSED:
+                    self._active_jobs.pop(job_id, None)
+        return self._job_repo.get(job_id)
 
     def resume_batch(self, batch_id: str) -> list[DownloadJob]:
         updated: list[DownloadJob] = []
@@ -185,13 +215,22 @@ class QueueService:
             return None
         with self._lock:
             token = self._tokens.get(job_id)
+            live = self._active_jobs.get(job_id)
             if token is not None:
                 token.request_cancel()
-        if job.state in {JobState.QUEUED, JobState.PAUSED, JobState.FAILED, JobState.AWAITING_SELECTION}:
-            if job.temp_path:
-                Path(job.temp_path).unlink(missing_ok=True)
+        if job.state not in {JobState.COMPLETED, JobState.CANCELLED, JobState.SKIPPED}:
+            if token is None and job.temp_path:
+                temp = Path(job.temp_path)
+                temp.unlink(missing_ok=True)
+                for extra in temp.parent.glob(f"{temp.name}.*"):
+                    if extra.is_file():
+                        extra.unlink(missing_ok=True)
             job.transition_to(JobState.CANCELLED, "Cancelled")
             self._job_repo.save(job)
+            with self._lock:
+                if live is not None:
+                    live.state = JobState.CANCELLED
+                    live.current_activity_step = "Cancelled"
         return self._job_repo.get(job_id)
 
     def cancel_batch(self, batch_id: str) -> list[DownloadJob]:
@@ -201,6 +240,38 @@ class QueueService:
             if res is not None:
                 updated.append(res)
         return updated
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock:
+            if job_id in self._active_jobs:
+                return False
+        job = self._job_repo.get(job_id)
+        if job is None:
+            return False
+        if job.state in {JobState.DOWNLOADING, JobState.POSTPROCESSING, JobState.PROBING}:
+            return False
+        if job.temp_path and job.state != JobState.COMPLETED:
+            Path(job.temp_path).unlink(missing_ok=True)
+        self._job_repo.delete(job_id)
+        return True
+
+    def delete_jobs(self, job_ids: list[str]) -> int:
+        deleted = 0
+        for job_id in job_ids:
+            if self.delete_job(job_id):
+                deleted += 1
+        return deleted
+
+    def clear_finished_jobs(self, include_failed: bool = True) -> int:
+        target_states = {JobState.COMPLETED, JobState.CANCELLED, JobState.SKIPPED}
+        if include_failed:
+            target_states.add(JobState.FAILED)
+        ids = [
+            job.job_id
+            for job in self._job_repo.list_all()
+            if job.state in target_states
+        ]
+        return self.delete_jobs(ids)
 
     def retry_jobs(
         self,
@@ -241,9 +312,21 @@ class QueueService:
             token = CancelToken()
             with self._lock:
                 self._tokens[job_id] = token
+                self._active_jobs[job_id] = job
             try:
                 return self._download_service.execute_job(job, token)
             except AppError as exc:
+                latest = self._job_repo.get(job_id)
+                if token.is_cancelled or (latest and latest.state == JobState.CANCELLED):
+                    if job.state != JobState.CANCELLED:
+                        job.transition_to(JobState.CANCELLED, "Cancelled")
+                        self._job_repo.save(job)
+                    return job
+                if token.is_paused:
+                    if job.state != JobState.PAUSED:
+                        job.transition_to(JobState.PAUSED, "Paused")
+                        self._job_repo.save(job)
+                    return job
                 safe_message = self._credentials.redact_secrets(exc.message)
                 if exc.retryable and attempt_index < max_retries:
                     attempt_index += 1
@@ -271,6 +354,17 @@ class QueueService:
                 )
                 return job
             except (OSError, RuntimeError, ValueError, TypeError, LookupError, ArithmeticError) as exc:
+                latest = self._job_repo.get(job_id)
+                if token.is_cancelled or (latest and latest.state == JobState.CANCELLED):
+                    if job.state != JobState.CANCELLED:
+                        job.transition_to(JobState.CANCELLED, "Cancelled")
+                        self._job_repo.save(job)
+                    return job
+                if token.is_paused:
+                    if job.state != JobState.PAUSED:
+                        job.transition_to(JobState.PAUSED, "Paused")
+                        self._job_repo.save(job)
+                    return job
                 safe_message = self._credentials.redact_secrets(str(exc))
                 job.error_code = "ERR_INTERNAL"
                 job.error_message = safe_message
@@ -289,13 +383,17 @@ class QueueService:
             finally:
                 with self._lock:
                     self._tokens.pop(job_id, None)
+                    self._active_jobs.pop(job_id, None)
 
     def process_pending(self, batch_id: str | None = None) -> list[DownloadJob]:
         settings = self._settings_repo.load()
         concurrency = max(1, settings.max_concurrency)
+        with self._lock:
+            running_ids = set(self._tokens.keys())
         pending = [
             j
             for j in self.list_jobs(state=JobState.QUEUED, batch_id=batch_id)
+            if j.job_id not in running_ids
         ]
         if not pending:
             return []

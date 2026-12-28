@@ -43,6 +43,9 @@ def _serialize_probe(result: ProbeResult) -> dict[str, object]:
         "restriction_reason": result.restriction_reason,
         "estimated_total_bytes": result.estimated_total_bytes,
         "is_approximate_size": result.is_approximate_size,
+        "is_partial_preview": bool(result.extensions.get("is_partial_preview", False)),
+        "highlighted_item_index": result.extensions.get("highlighted_item_index"),
+        "timings": result.extensions.get("timings", {}),
         "capabilities": sorted(str(c) for c in result.capabilities),
         "warnings": list(result.warnings),
         "option_definitions": [
@@ -71,9 +74,19 @@ def _serialize_probe(result: ProbeResult) -> dict[str, object]:
                 "album": i.album,
                 "duration_seconds": i.duration_seconds,
                 "thumbnail_url": i.thumbnail_url,
+                "preview_thumbnail_url": i.preview_thumbnail_url,
                 "available": i.available,
                 "unavailable_reason": i.unavailable_reason,
                 "livestream_status": str(i.livestream_status),
+                "width": i.extensions.get("width"),
+                "height": i.extensions.get("height"),
+                "original_ext": i.extensions.get("original_ext"),
+                "mime_type": i.extensions.get("mime_type"),
+                "media_type": i.extensions.get("media_type"),
+                "preview_media_url": i.extensions.get("preview_media_url"),
+                "alt_text": i.extensions.get("alt_text"),
+                "author_handle": i.extensions.get("author_handle"),
+                "post_date": i.extensions.get("post_date"),
                 "formats": [asdict(f) for f in i.formats],
             }
             for i in result.items
@@ -208,10 +221,17 @@ class LocalCoreApiDispatcher:
             url = str(params.get("url") or "")
             cred_id = params.get("credential_profile_id")
             include_entries = bool(params.get("include_entries", True))
+            fast_preview = bool(params.get("fast_preview", False))
+            playlist_start = int(params.get("playlist_start", 1))
+            playlist_end_raw = params.get("playlist_end")
+            playlist_end = int(playlist_end_raw) if playlist_end_raw is not None else None
             res = self._probe.probe(
                 url,
                 credential_profile_id=str(cred_id) if cred_id else None,
                 include_entries=include_entries,
+                fast_preview=fast_preview,
+                playlist_start=playlist_start,
+                playlist_end=playlist_end,
             )
             self._probe_cache[res.normalized_url] = res
             return _serialize_probe(res)
@@ -219,8 +239,10 @@ class LocalCoreApiDispatcher:
         if method == "plan":
             url = str(params.get("url") or "")
             probe_res = self._probe_cache.get(url)
+            if probe_res is None or bool(probe_res.extensions.get("is_partial_preview", False)):
+                probe_res = self._probe.get_cached_probe(url, require_full=True)
             if probe_res is None:
-                probe_res = self._probe.probe(url)
+                probe_res = self._probe.probe(url, fast_preview=False)
                 self._probe_cache[probe_res.normalized_url] = probe_res
             settings = self._settings_repo.load()
             raw_sel = params.get("selection_config") or {}
@@ -315,6 +337,19 @@ class LocalCoreApiDispatcher:
                 ]
             job = self._queue.cancel_job(str(params.get("job_id") or ""))
             return [_serialize_job(job)] if job else []
+
+        if method == "queue.delete":
+            raw_ids = params.get("job_ids")
+            if isinstance(raw_ids, list):
+                count = self._queue.delete_jobs([str(x) for x in raw_ids])
+                return {"deleted": count > 0, "deleted_count": count}
+            deleted = self._queue.delete_job(str(params.get("job_id") or ""))
+            return {"deleted": deleted, "deleted_count": 1 if deleted else 0}
+
+        if method == "queue.clear":
+            include_failed = bool(params.get("include_failed", True))
+            count = self._queue.clear_finished_jobs(include_failed=include_failed)
+            return {"deleted_count": count}
 
         if method == "queue.retry":
             jobs = self._queue.retry_jobs(

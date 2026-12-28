@@ -31,8 +31,6 @@ KNOWN_MEDIA_HOSTS = (
     "soundcloud.com",
     "vimeo.com",
     "tiktok.com",
-    "x.com",
-    "twitter.com",
     "facebook.com",
     "fb.watch",
     "instagram.com",

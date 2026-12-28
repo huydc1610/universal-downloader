@@ -34,6 +34,7 @@ ALLOWED_JOB_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
         {
             JobState.AWAITING_SELECTION,
             JobState.DOWNLOADING,
+            JobState.PAUSED,
             JobState.FAILED,
             JobState.CANCELLED,
         }
@@ -57,6 +58,7 @@ ALLOWED_JOB_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.POSTPROCESSING: frozenset(
         {
             JobState.COMPLETED,
+            JobState.PAUSED,
             JobState.FAILED,
             JobState.CANCELLED,
         }

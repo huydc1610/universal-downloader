@@ -4,6 +4,9 @@ from enum import StrEnum
 class ContentKind(StrEnum):
     SINGLE_SONG = "single_song"
     SINGLE_VIDEO = "single_video"
+    PHOTO = "photo"
+    ANIMATED_GIF = "animated_gif"
+    MEDIA_COLLECTION = "media_collection"
     PLAYLIST = "playlist"
     ALBUM = "album"
     CHANNEL_OR_ARTIST_PAGE = "channel_or_artist_page"
@@ -27,6 +30,8 @@ class OutputKind(StrEnum):
     AUDIO_AND_VIDEO = "audio_and_video"
     THUMBNAIL_ONLY = "thumbnail_only"
     ORIGINAL_FILE = "original_file"
+    PHOTO = "photo"
+    GIF = "gif"
 
 
 class ThumbnailMode(StrEnum):

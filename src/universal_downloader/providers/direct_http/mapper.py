@@ -103,6 +103,8 @@ def map_direct_http_probe(
 
     ext = Path(filename).suffix.lstrip(".").lower() or guessed_ext.lstrip(".") or "bin"
     stem = Path(filename).stem or "download"
+    is_gif = content_type == "image/gif" or ext == "gif"
+    is_photo = content_type.startswith("image/") and not is_gif
     convertible = content_type.startswith(CONVERTIBLE_MIME_PREFIXES)
 
     fmt_option = FormatOption(
@@ -120,18 +122,36 @@ def map_direct_http_probe(
         caps.add(Capability.AUDIO)
     if convertible and content_type.startswith("video/"):
         caps.add(Capability.VIDEO)
+        caps.add(Capability.ANIMATED_GIF)
+    if is_gif:
+        caps.add(Capability.ANIMATED_GIF)
+    if is_photo:
+        caps.add(Capability.PHOTO)
+
+    item_kind = (
+        ContentKind.ANIMATED_GIF
+        if is_gif
+        else (ContentKind.PHOTO if is_photo else ContentKind.DIRECT_FILE)
+    )
+    media_type = "animated_gif" if is_gif else ("photo" if is_photo else None)
+    preview_url = final_url if (is_gif or is_photo) else None
 
     item = DownloadableItem(
         item_id=filename,
         source_url=final_url,
         normalized_source_id=f"direct_http:{final_url}",
-        content_kind=ContentKind.DIRECT_FILE,
+        content_kind=item_kind,
         title=stem,
+        thumbnail_url=preview_url,
+        preview_thumbnail_url=preview_url,
         formats=(fmt_option,),
         extensions={
             "original_filename": filename,
-            "original_ext": ext,
+            "original_ext": "gif" if is_gif else ext,
             "content_type": content_type,
+            "mime_type": content_type,
+            "media_type": media_type,
+            "preview_media_url": preview_url if is_gif else None,
             "accept_ranges": accept_ranges,
             "convertible_media": convertible,
             "status_code": status_code,
@@ -149,7 +169,7 @@ def map_direct_http_probe(
         source_url=source_url,
         normalized_url=final_url,
         platform="direct_http",
-        content_kind=ContentKind.DIRECT_FILE,
+        content_kind=item_kind,
         title=filename,
         items=(item,),
         capabilities=frozenset(caps),

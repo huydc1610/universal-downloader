@@ -56,11 +56,17 @@ class ThumbnailsProcessor:
         )
         if needs_ffmpeg and ffmpeg_bin:
             tmp_out = Path(f"{out_path}.thumb.part{out_path.suffix}")
-            cmd = [ffmpeg_bin, "-y", "-i", str(thumb.path)]
+            cmd = [ffmpeg_bin, "-y", "-nostdin", "-loglevel", "error", "-i", str(thumb.path)]
             if crop_square:
                 cmd.extend(["-vf", "crop='min(iw,ih)':'min(iw,ih)'"])
             cmd.append(str(tmp_out))
-            completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             if completed.returncode == 0 and tmp_out.exists():
                 if context.selection.output_kind == OutputKind.THUMBNAIL_ONLY:
                     return [

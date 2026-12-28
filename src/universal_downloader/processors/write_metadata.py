@@ -50,7 +50,7 @@ class WriteMetadataProcessor:
                 tags["date"] = str(item.release_year)
             if item.track_number:
                 tags["tracknumber"] = str(item.track_number)
-            tags.save(str(primary.path))
+            tags.save(str(primary.path), v2_version=3)
         elif ext in {".m4a", ".mp4"}:
             mp4 = MP4(str(primary.path))
             mp4["\xa9nam"] = [item.title]

@@ -1,8 +1,13 @@
+import inspect
+import re
+import threading
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+import httpx
 import yt_dlp
+import yt_dlp.cookies
 
 from universal_downloader.core.errors import (
     AccessDeniedError,
@@ -54,49 +59,161 @@ class YtDlpClient(Protocol):
 
 
 class DefaultYtDlpClient:
+    def __init__(self) -> None:
+        self._cookie_lock = threading.Lock()
+        self._cookie_jars: dict[
+            tuple[str | None, str | None], yt_dlp.cookies.YoutubeDLCookieJar
+        ] = {}
+        self.cookie_load_count = 0
+
+    def _get_session_cookiejar(
+        self,
+        cookie_file_path: str | None,
+        browser_profile: str | None,
+    ) -> yt_dlp.cookies.YoutubeDLCookieJar | None:
+        if not cookie_file_path and not browser_profile:
+            return None
+        key = (cookie_file_path, browser_profile)
+        with self._cookie_lock:
+            cached = self._cookie_jars.get(key)
+            if cached is not None:
+                return cached
+            self.cookie_load_count += 1
+            if cookie_file_path:
+                jar = yt_dlp.cookies.YoutubeDLCookieJar(cookie_file_path)
+                jar.load()
+            else:
+                assert browser_profile is not None
+                jar = yt_dlp.cookies.extract_cookies_from_browser(browser_profile)
+            self._cookie_jars[key] = jar
+            return jar
+
+    def _try_youtube_oembed(self, url: str) -> dict[str, object] | None:
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        if "youtube.com" not in host and "youtu.be" not in host:
+            return None
+        query = parse_qs(parsed.query)
+        if "list" in query and "v" not in query:
+            return None
+        if "/playlist" in parsed.path:
+            return None
+        video_id = (
+            parsed.path.strip("/").split("/")[0]
+            if "youtu.be" in host
+            else (query.get("v") or [None])[0]
+        )
+        if not video_id:
+            return None
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        try:
+            resp = httpx.get(
+                "https://www.youtube.com/oembed",
+                params={"url": watch_url, "format": "json"},
+                timeout=4.0,
+            )
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            data = resp.json()
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or not data.get("title"):
+            return None
+        thumb = data.get("thumbnail_url")
+        return {
+            "_udl_partial_preview": True,
+            "id": video_id,
+            "title": str(data.get("title") or "Untitled"),
+            "uploader": str(data.get("author_name") or "").strip() or None,
+            "webpage_url": url,
+            "thumbnail": str(thumb) if isinstance(thumb, str) else None,
+            "extractor_key": "Youtube",
+            "formats": [],
+        }
+
     def extract_info(
         self,
         url: str,
         include_entries: bool,
         cookie_file_path: str | None = None,
         browser_profile: str | None = None,
+        fast_preview: bool = False,
+        playlist_start: int = 1,
+        playlist_end: int | None = None,
     ) -> dict[str, object]:
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        is_playlist_url = bool(include_entries and ("list" in query or "/playlist" in parsed.path))
+
+        if fast_preview and not is_playlist_url and not cookie_file_path and not browser_profile:
+            oembed = self._try_youtube_oembed(url)
+            if oembed is not None:
+                return oembed
+
         opts: dict[str, object] = {
             "quiet": True,
             "no_warnings": True,
+            "no_color": True,
             "skip_download": True,
             "noplaylist": not include_entries,
-            "extract_flat": False,
+            "extract_flat": "in_playlist" if is_playlist_url else False,
+            "socket_timeout": 15,
+            "retries": 2,
+            "extractor_retries": 1,
+            "writesubtitles": False,
+            "writeautomaticsub": False,
+            "getcomments": False,
+            "writethumbnail": False,
+            "ignoreerrors": "only_download",
         }
-        if cookie_file_path:
-            opts["cookiefile"] = cookie_file_path
-        elif browser_profile:
-            opts["cookiesfrombrowser"] = (browser_profile,)
+        if is_playlist_url:
+            opts["playliststart"] = max(1, playlist_start)
+            effective_end = playlist_end if playlist_end is not None else (25 if fast_preview else None)
+            if effective_end is not None:
+                opts["playlistend"] = effective_end
+
+        session_jar = self._get_session_cookiejar(cookie_file_path, browser_profile)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
+                if session_jar is not None:
+                    for cookie in session_jar:
+                        ydl.cookiejar.set_cookie(cookie)
                 info = ydl.extract_info(url, download=False)
         except yt_dlp.utils.DownloadError as exc:
             raise _classify_ytdlp_error(str(exc)) from exc
         if not isinstance(info, dict):
             raise UnsupportedSourceError()
+        if fast_preview and is_playlist_url:
+            entries = info.get("entries")
+            entry_count = len(entries) if isinstance(entries, list) else 0
+            playlist_count = info.get("playlist_count")
+            has_more = (
+                isinstance(playlist_count, int) and playlist_count > entry_count
+            ) or (effective_end is not None and entry_count >= effective_end)
+            if has_more:
+                info["_udl_partial_preview"] = True
         return info
 
 
 def _classify_ytdlp_error(message: str) -> Exception:
-    lower = message.lower()
+    cleaned = re.sub(r"\x1b\[[0-9;]*m", "", message).strip()
+    lower = cleaned.lower()
     if "429" in lower or "too many requests" in lower:
-        return RateLimitedError(message)
+        return RateLimitedError(cleaned)
     if any(tok in lower for tok in ("sign in", "login", "cookies", "members-only", "private video")):
-        return LoginRequiredError(message)
+        return LoginRequiredError(cleaned)
     if any(tok in lower for tok in ("403", "401", "age-restricted", "geo", "country", "blocked")):
-        return AccessDeniedError(message)
+        return AccessDeniedError(cleaned)
     if any(tok in lower for tok in ("404", "410", "unavailable", "removed", "deleted")):
-        return NotFoundError(message)
+        return NotFoundError(cleaned)
     if any(tok in lower for tok in ("timed out", "timeout", "dns", "connection", "network", "temporary failure")):
-        return NetworkError(message)
+        return NetworkError(cleaned)
     if "unsupported url" in lower:
-        return UnsupportedSourceError(message)
-    return UnsupportedSourceError(message)
+        return UnsupportedSourceError(cleaned)
+    return UnsupportedSourceError(cleaned)
 
 
 def _strip_list_param(url: str) -> str:
@@ -222,12 +339,24 @@ class YtDlpSourceProvider:
             if request.include_entries
             else _strip_list_param(request.input_ref.normalized_url)
         )
-        info = self._client.extract_info(
-            target_url,
-            include_entries=request.include_entries,
-            cookie_file_path=context.cookie_file_path,
-            browser_profile=context.browser_profile,
-        )
+        sig = inspect.signature(self._client.extract_info)
+        if "fast_preview" in sig.parameters:
+            info = self._client.extract_info(
+                target_url,
+                include_entries=request.include_entries,
+                cookie_file_path=context.cookie_file_path,
+                browser_profile=context.browser_profile,
+                fast_preview=request.fast_preview,
+                playlist_start=request.playlist_start,
+                playlist_end=request.playlist_end,
+            )
+        else:
+            info = self._client.extract_info(
+                target_url,
+                include_entries=request.include_entries,
+                cookie_file_path=context.cookie_file_path,
+                browser_profile=context.browser_profile,
+            )
         return map_probe_info(
             info=info,
             provider_id=self.manifest.provider_id,
@@ -376,8 +505,21 @@ class YtDlpSourceProvider:
                 format_spec = video_fmt.format_id
                 needs_merge = False
             else:
-                format_spec = "bestvideo+bestaudio/best"
-                needs_merge = True
+                target_h = _resolution_height(selection.quality)
+                if selection.audio_mode == "none":
+                    format_spec = (
+                        f"bestvideo[height<={target_h}]/bestvideo"
+                        if target_h > 0
+                        else "bestvideo/best"
+                    )
+                    needs_merge = False
+                else:
+                    format_spec = (
+                        f"bestvideo[height<={target_h}]+bestaudio/best[height<={target_h}]/best"
+                        if target_h > 0
+                        else "bestvideo+bestaudio/best"
+                    )
+                    needs_merge = True
             resources.append(
                 ResolvedResource(
                     url=item.source_url,
@@ -388,12 +530,26 @@ class YtDlpSourceProvider:
                     credential_profile_id=context.credential_profile_id,
                 )
             )
-            if needs_merge:
+            if needs_merge and selection.output_kind != OutputKind.GIF:
                 steps.append(
                     ProcessorStep(
                         processor_id="ffmpeg_merge",
                         activity_label="Merging video and audio",
                         params={"container": selection.format_name},
+                        required=True,
+                    )
+                )
+            if selection.output_kind == OutputKind.GIF:
+                steps.append(
+                    ProcessorStep(
+                        processor_id="video_to_gif",
+                        activity_label="Converting video to GIF",
+                        params={
+                            "fps": selection.provider_options.get("gif_fps", 30),
+                            "max_width": selection.provider_options.get("gif_max_width", 720),
+                            "loop": selection.provider_options.get("gif_loop", 0),
+                            "quality_preset": selection.provider_options.get("gif_quality", "balanced"),
+                        },
                         required=True,
                     )
                 )

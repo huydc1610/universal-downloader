@@ -1,6 +1,5 @@
 import shutil
 import subprocess
-from pathlib import Path
 
 from universal_downloader.core.capabilities import Capability
 from universal_downloader.core.errors import MissingToolError
@@ -42,13 +41,46 @@ class AudioConvertProcessor:
         if not ffmpeg_bin:
             raise MissingToolError("ffmpeg")
 
-        converted_tmp = Path(f"{context.final_output_path}.conv.{target_format}.part")
+        converted_tmp = context.final_output_path.with_name(
+            f"{context.final_output_path.stem}.conv.part.{target_format}"
+        )
         converted_tmp.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [ffmpeg_bin, "-y", "-i", str(primary.path), "-vn"]
-        if target_format in {"mp3", "m4a", "opus"} and quality.endswith("k") and quality[:-1].isdigit():
-            cmd.extend(["-b:a", quality])
+        src_ext = primary.path.suffix.lower()
+        can_stream_copy = (
+            (target_format == "opus" and src_ext == ".webm" and quality in {"best", "original"})
+            or (target_format == "m4a" and src_ext == ".mp4" and quality in {"best", "original"})
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-threads",
+            "0",
+            "-i",
+            str(primary.path),
+            "-vn",
+        ]
+        if can_stream_copy:
+            cmd.extend(["-c:a", "copy"])
+        else:
+            if target_format == "mp3":
+                cmd.extend(["-c:a", "libmp3lame", "-compression_level", "7"])
+            if (
+                target_format in {"mp3", "m4a", "opus"}
+                and quality.endswith("k")
+                and quality[:-1].isdigit()
+            ):
+                cmd.extend(["-b:a", quality])
         cmd.append(str(converted_tmp))
-        completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.strip() or "FFmpeg audio conversion failed.")
 

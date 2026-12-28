@@ -73,6 +73,20 @@ class _JobProgressReporter:
         )
 
 
+def _check_control(job_id: str, cancel_token: CancelToken) -> None:
+    if cancel_token.is_cancelled:
+        raise JobCancelledError(job_id)
+    if cancel_token.is_paused:
+        raise JobPausedError(job_id)
+
+
+def _cleanup_part_files(part_path: Path) -> None:
+    part_path.unlink(missing_ok=True)
+    for extra in part_path.parent.glob(f"{part_path.name}.*"):
+        if extra.is_file():
+            extra.unlink(missing_ok=True)
+
+
 class DownloadService:
     def __init__(
         self,
@@ -104,6 +118,8 @@ class DownloadService:
             self._job_repo.save(job)
             return job
 
+        _check_control(job.job_id, cancel_token)
+
         provider = self._registry.get_provider(job.provider_id)
         if provider is None:
             raise AppError(
@@ -129,6 +145,7 @@ class DownloadService:
             context,
             destination_path=Path(job.final_path),
         )
+        _check_control(job.job_id, cancel_token)
         for warning in resolved.warnings:
             if warning not in job.warnings:
                 job.warnings.append(warning)
@@ -166,10 +183,7 @@ class DownloadService:
 
         try:
             for idx, resource in enumerate(resolved.resources):
-                if cancel_token.is_cancelled:
-                    raise JobCancelledError(job.job_id)
-                if cancel_token.is_paused:
-                    raise JobPausedError(job.job_id)
+                _check_control(job.job_id, cancel_token)
 
                 transport = self._registry.get_transport_for(resource)
                 is_primary = resource.resource_role == "primary" or (
@@ -189,10 +203,12 @@ class DownloadService:
                         cookie_file_path=cookie_file,
                         browser_profile=browser_profile,
                     )
+                    _check_control(job.job_id, cancel_token)
                     downloaded_files.append(downloaded)
                 except (JobPausedError, JobCancelledError):
                     raise
                 except Exception as exc:
+                    _check_control(job.job_id, cancel_token)
                     if is_primary:
                         raise
                     safe_msg = self._credentials.redact_secrets(str(exc))
@@ -200,6 +216,7 @@ class DownloadService:
                         f"Secondary asset ({resource.resource_role}) unavailable: {safe_msg}"
                     )
 
+            _check_control(job.job_id, cancel_token)
             job.transition_to(JobState.POSTPROCESSING, "Post-processing")
             self._job_repo.save(job)
             self._emitter.emit(
@@ -215,6 +232,7 @@ class DownloadService:
             )
 
             def on_activity(label: str) -> None:
+                _check_control(job.job_id, cancel_token)
                 job.current_activity_step = label
                 self._emitter.emit(
                     job_id=job.job_id,
@@ -238,6 +256,7 @@ class DownloadService:
             processed = self._pipeline.run(
                 downloaded_files, resolved.processor_steps, proc_context
             )
+            _check_control(job.job_id, cancel_token)
             job.warnings = proc_context.warnings
             for f in downloaded_files:
                 if f.resource_role != "primary" and f.path.exists() and f.path != final_path:
@@ -265,16 +284,25 @@ class DownloadService:
             )
             return job
         except JobPausedError:
+            if cancel_token.is_cancelled:
+                _cleanup_part_files(part_path)
+                if job.state != JobState.CANCELLED:
+                    job.transition_to(JobState.CANCELLED, "Cancelled")
+                    self._job_repo.save(job)
+                self._event_bus.publish(JobCancelled(job_id=job.job_id))
+                return job
             if part_path.exists():
                 job.bytes_downloaded = part_path.stat().st_size
-            job.transition_to(JobState.PAUSED, "Paused")
-            self._job_repo.save(job)
+            if job.state != JobState.PAUSED:
+                job.transition_to(JobState.PAUSED, "Paused")
+                self._job_repo.save(job)
             self._event_bus.publish(JobPaused(job_id=job.job_id))
             return job
         except JobCancelledError:
-            part_path.unlink(missing_ok=True)
-            job.transition_to(JobState.CANCELLED, "Cancelled")
-            self._job_repo.save(job)
+            _cleanup_part_files(part_path)
+            if job.state != JobState.CANCELLED:
+                job.transition_to(JobState.CANCELLED, "Cancelled")
+                self._job_repo.save(job)
             self._event_bus.publish(JobCancelled(job_id=job.job_id))
             return job
 

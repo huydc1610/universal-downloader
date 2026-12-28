@@ -6,6 +6,8 @@ class Capability(StrEnum):
     COLLECTION = "collection"
     AUDIO = "audio"
     VIDEO = "video"
+    PHOTO = "photo"
+    ANIMATED_GIF = "animated_gif"
     THUMBNAIL = "thumbnail"
     SUBTITLES = "subtitles"
     METADATA = "metadata"
